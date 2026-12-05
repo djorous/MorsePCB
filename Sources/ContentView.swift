@@ -210,14 +210,12 @@ struct ContentView: View {
         VStack(spacing: 16) {
             Spacer()
 
-            // Large live symbol readout
             Text(viewModel.currentPath.isEmpty ? " " : MorseBoardData.formatMorse(viewModel.currentPath))
                 .font(.system(size: 42, weight: .bold, design: .monospaced))
                 .tracking(8)
                 .foregroundColor(ledGreen)
                 .frame(height: 52)
 
-            // Large capacitive keyer pad
             ZStack {
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
                     .fill(viewModel.isPressing ? Color(hex: 0x15281A) : Color(hex: 0x121419))

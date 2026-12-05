@@ -45,6 +45,7 @@ struct PCBBoardView: View {
 
     private let traceColor = Color(hex: 0x8A8F96)
     private let silkColor = Color(hex: 0x9BA0A8)
+    private let brightSilkColor = Color(hex: 0xE4E7EC)
     private let ledOffFill = Color(hex: 0x242830)
     private let ledGreen = Color(hex: 0x00FF41)
     private let ledVisitedFill = Color(hex: 0x0D4A1C)
@@ -59,7 +60,14 @@ struct PCBBoardView: View {
             )
             let boardW = MorseBoardData.logicalWidth * scale
             let boardH = MorseBoardData.logicalHeight * scale
+            let isListenMode = viewModel.mode == .listen
             let activeKochSet = Set(viewModel.activeKochLetters)
+            let visibleNodes: [MorseNode] = isListenMode
+                ? MorseBoardData.nodes.filter { activeKochSet.contains($0.letter) }
+                : MorseBoardData.nodes
+            let visibleTraces: Set<String> = isListenMode
+                ? MorseBoardData.requiredTraceCodes(forLetters: activeKochSet)
+                : Set(MorseBoardData.nodes.map { $0.id })
 
             ZStack(alignment: .topLeading) {
                 // Outer metallic rim
@@ -132,6 +140,8 @@ struct PCBBoardView: View {
                     let activeSet = viewModel.activePrefixes
 
                     for node in MorseBoardData.nodes {
+                        guard visibleTraces.contains(node.id) else { continue }
+
                         let parentPt: CGPoint
                         if let parent = MorseBoardData.nodeByCode[node.parentCode] {
                             parentPt = CGPoint(x: parent.x * scale, y: parent.y * scale)
@@ -149,7 +159,7 @@ struct PCBBoardView: View {
 
                         let isError = viewModel.errorPath == node.id
                         let isActive = activeSet.contains(node.id)
-                        let isFadedMastery = viewModel.autoFadeMastery && viewModel.isLetterMastered(node.letter)
+                        let isFadedMastery = !isListenMode && viewModel.autoFadeMastery && viewModel.isLetterMastered(node.letter)
 
                         let baseTrace = (viewModel.isBlindMode || isFadedMastery) ? traceColor.opacity(0.20) : traceColor
                         let color: Color = isError ? ledRed : (isActive ? ledGreen : baseTrace)
@@ -175,13 +185,13 @@ struct PCBBoardView: View {
                 }
                 .allowsHitTesting(false)
 
-                // 26 Interactive LED Nodes + Labels
-                ForEach(MorseBoardData.nodes) { node in
+                // Interactive LED Nodes + Labels (locked letters completely omitted in Listen mode)
+                ForEach(visibleNodes) { node in
                     let isActive = viewModel.currentPath == node.id
                     let isVisited = !isActive && viewModel.activePrefixes.contains(node.id)
                     let isError = viewModel.errorPath == node.id
-                    let isLockedInListen = viewModel.mode == .listen && !activeKochSet.contains(node.letter)
-                    let isFadedMastery = viewModel.autoFadeMastery && viewModel.isLetterMastered(node.letter) && !isActive && !isError
+                    // Never fade unlocked Koch buttons in Listen mode
+                    let isFadedMastery = !isListenMode && viewModel.autoFadeMastery && viewModel.isLetterMastered(node.letter) && !isActive && !isError
 
                     let fillColor: Color = {
                         if isError { return ledRed }
@@ -194,7 +204,8 @@ struct PCBBoardView: View {
                         if isError { return Color(hex: 0xFFC2BE) }
                         if isActive { return Color(hex: 0xBAFFC9) }
                         if isVisited { return ledVisitedStroke }
-                        return (isLockedInListen || isFadedMastery) ? traceColor.opacity(0.25) : traceColor
+                        if isFadedMastery { return traceColor.opacity(0.25) }
+                        return isListenMode ? Color(hex: 0xCFD4DC) : traceColor
                     }()
 
                     Group {
@@ -222,7 +233,7 @@ struct PCBBoardView: View {
                                 .frame(width: 13 * scale, height: 30 * scale)
                         }
                     }
-                    .opacity(isLockedInListen ? 0.35 : (isFadedMastery ? 0.28 : 1.0))
+                    .opacity(isFadedMastery ? 0.28 : 1.0)
                     .shadow(
                         color: isError ? ledRed.opacity(0.9) : (isActive ? ledGreen.opacity(0.95) : .clear),
                         radius: (isActive || isError) ? 8 * scale : 0
@@ -230,26 +241,23 @@ struct PCBBoardView: View {
                     .contentShape(Rectangle().inset(by: -9 * scale))
                     .position(x: node.x * scale, y: node.y * scale)
                     .onTapGesture {
-                        if !isLockedInListen {
-                            viewModel.handleBoardNodeTap(node: node)
-                        }
+                        viewModel.handleBoardNodeTap(node: node)
                     }
 
                     let labelOpacity: Double = {
                         if isActive { return 1.0 }
-                        if isLockedInListen { return 0.18 }
                         if viewModel.isBlindMode {
-                            return viewModel.mode == .listen ? 0.25 : 0.0
+                            return isListenMode ? 0.30 : 0.0
                         }
                         if isFadedMastery {
-                            return viewModel.mode == .listen ? 0.45 : 0.15
+                            return 0.15
                         }
                         return 1.0
                     }()
 
                     Text(node.letter)
-                        .font(.system(size: 16 * scale, weight: isActive ? .bold : .medium))
-                        .foregroundColor(isActive ? .white : silkColor)
+                        .font(.system(size: 16 * scale, weight: (isActive || isListenMode) ? .bold : .medium))
+                        .foregroundColor(isActive ? .white : (isListenMode ? brightSilkColor : silkColor))
                         .opacity(labelOpacity)
                         .position(x: node.lx * scale, y: node.ly * scale)
                         .allowsHitTesting(false)
@@ -267,7 +275,7 @@ struct PCBBoardView: View {
                                 )
                         )
 
-                    if viewModel.mode == .listen {
+                    if isListenMode {
                         VStack(spacing: 4 * scale) {
                             Text("TAP TO REPLAY SOUND")
                                 .font(.system(size: 13 * scale, weight: .semibold))

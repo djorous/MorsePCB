@@ -14,17 +14,24 @@ final class MorsePCBTests: XCTestCase {
     }
 
     func testLeafNodeDetection() {
-        // Leaf nodes have no valid child extensions
         let leaves = ["---", "....", "...-", "..-.", ".-..", ".--.", ".---", "-...", "-..-", "-.-.", "-.--", "--..", "--.-"]
         for code in leaves {
             XCTAssertTrue(MorseBoardData.isLeafCode(code), "Expected \(code) to be a leaf node")
         }
 
-        // Prefix nodes must NOT auto-commit as leaves
         let prefixes = [".", "-", "..", ".-", "-.", "--", "...", "..-", ".-.", ".--", "-..", "-.-", "--."]
         for code in prefixes {
             XCTAssertFalse(MorseBoardData.isLeafCode(code), "Expected \(code) NOT to be a leaf node")
         }
+    }
+
+    func testRequiredTraceCodesForUnlockedKochLetters() {
+        // K = "-.-" (needs "-", "-.", "-.-"), M = "--" (needs "-", "--")
+        let traces = MorseBoardData.requiredTraceCodes(forLetters: ["K", "M"])
+        XCTAssertEqual(traces, Set(["-", "--", "-.", "-.-"]))
+        // Unrelated right-side traces must not be included
+        XCTAssertFalse(traces.contains("."))
+        XCTAssertFalse(traces.contains("..."))
     }
 
     func testDictionaryCoversAll26LettersPerTier() {
@@ -55,8 +62,8 @@ final class MorsePCBTests: XCTestCase {
     }
 
     func testTargetResponseTimeScalesWithComplexity() {
-        let eTime = MorseBoardData.targetResponseTime(forCode: ".")      // 1.0 + 0.15 = 1.15
-        let qTime = MorseBoardData.targetResponseTime(forCode: "--.-")   // 1.0 + 0.15 + 1.05 = 2.20
+        let eTime = MorseBoardData.targetResponseTime(forCode: ".")
+        let qTime = MorseBoardData.targetResponseTime(forCode: "--.-")
         XCTAssertEqual(eTime, 1.15, accuracy: 0.001)
         XCTAssertEqual(qTime, 2.20, accuracy: 0.001)
         XCTAssertGreaterThan(qTime, eTime)
@@ -67,17 +74,59 @@ final class MorsePCBTests: XCTestCase {
         XCTAssertFalse(stat.isMastered)
         XCTAssertEqual(stat.practiceWeight, 2.5, accuracy: 0.001)
 
-        // 4 hits -> not enough tries yet
         stat.hits = 4
         XCTAssertFalse(stat.isMastered)
 
-        // 5 hits, 0 misses -> 100% accuracy, mastered
         stat.hits = 5
         XCTAssertTrue(stat.isMastered)
 
-        // 5 hits, 5 misses -> 50% accuracy, not mastered, higher practice weight
-        var weak = LetterStat(hits: 5, misses: 5)
+        let weak = LetterStat(hits: 5, misses: 5)
         XCTAssertFalse(weak.isMastered)
         XCTAssertGreaterThan(weak.practiceWeight, stat.practiceWeight)
+    }
+
+    @MainActor
+    func testListenMissRevealsMissedLetterThenAdvances() {
+        let vm = MorseViewModel()
+        vm.mode = .listen
+        vm.kochLevel = 4
+        vm.listenWPM = 28
+        vm.listenMissRevealDelay = 0.05
+        vm.listenPostRevealNextDelay = 0.05
+        vm.listenTarget = "K"
+        vm.listenStreak = 3
+        vm.listenAwaitingGuess = true
+
+        guard let wrongNode = MorseBoardData.nodeByCode["--"] else {
+            XCTFail("Missing node for M")
+            return
+        }
+
+        // Tap wrong letter M when target is K
+        vm.submitListenGuess(node: wrongNode)
+
+        // Immediately after miss: streak reset, wrong node flagged, target NOT overwritten
+        XCTAssertEqual(vm.listenStreak, 0)
+        XCTAssertEqual(vm.errorPath, "--")
+        XCTAssertEqual(vm.listenTarget, "K")
+        XCTAssertFalse(vm.listenAwaitingGuess)
+        XCTAssertEqual(vm.recentListenResults.last, false)
+
+        // After reveal starts, it must reveal K ("-.-"), not a different letter
+        let revealExpectation = expectation(description: "Reveals missed letter K")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            XCTAssertEqual(vm.lastRevealedCode, "-.-", "Should reveal missed letter K (-.-)")
+            XCTAssertNil(vm.errorPath)
+            revealExpectation.fulfill()
+        }
+
+        // After reveal completes, the next prompt must fire and re-enable guessing
+        let nextPromptExpectation = expectation(description: "Advances to next Listen prompt")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+            XCTAssertTrue(vm.listenAwaitingGuess, "Next Listen prompt should be active after reveal finishes")
+            nextPromptExpectation.fulfill()
+        }
+
+        wait(for: [revealExpectation, nextPromptExpectation], timeout: 3.0)
     }
 }

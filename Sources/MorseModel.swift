@@ -38,12 +38,10 @@ struct LetterStat: Codable {
         return Double(hits) / Double(total)
     }
 
-    /// Mastery threshold for Auto-Fading Mastery: >= 85% accuracy over at least 5 attempts.
     var isMastered: Bool {
         total >= 5 && accuracy >= 0.85
     }
 
-    /// Higher weight = needs more practice (unseen or high miss rate).
     var practiceWeight: Double {
         if total == 0 { return 2.5 }
         let missRate = Double(misses) / Double(total)
@@ -105,12 +103,22 @@ enum MorseBoardData {
         nodeByCode[code + "."] == nil && nodeByCode[code + "-"] == nil
     }
 
-    /// Target net response time (seconds) for fast-response bonus in Drill mode.
-    /// Scales fairly with dot/dash count and excludes the post-letter commit pause.
     static func targetResponseTime(forCode code: String) -> Double {
         let dots = Double(code.filter { $0 == "." }.count)
         let dashes = Double(code.filter { $0 == "-" }.count)
         return 1.0 + (dots * 0.15) + (dashes * 0.35)
+    }
+
+    /// Returns all trace codes (prefixes) needed to connect the antenna to the given set of letters.
+    static func requiredTraceCodes(forLetters letters: Set<String>) -> Set<String> {
+        var result = Set<String>()
+        for letter in letters {
+            guard let code = codeByLetter[letter], !code.isEmpty else { continue }
+            for i in 1...code.count {
+                result.insert(String(code.prefix(i)))
+            }
+        }
+        return result
     }
 
     static func formatMorse(_ code: String) -> String {
@@ -184,7 +192,12 @@ final class MorseViewModel: ObservableObject {
     @Published var listenStreak: Int = 0
     @Published var listenAwaitingGuess: Bool = false
     @Published var recentListenResults: [Bool] = []
+    @Published private(set) var lastRevealedCode: String? = nil
     private var listenPromptTime: CFAbsoluteTime = 0
+
+    // Timing hooks (overridable in unit tests for fast deterministic execution)
+    var listenMissRevealDelay: Double = 0.35
+    var listenPostRevealNextDelay: Double = 0.40
 
     // Persisted per-letter stats
     @Published private(set) var letterStats: [String: LetterStat] = [:]
@@ -421,11 +434,22 @@ final class MorseViewModel: ObservableObject {
         currentPath = ""
         errorPath = nil
         statusOverride = nil
+        lastRevealedCode = nil
         nextListenPrompt(delay: 0.25)
     }
 
     func nextListenPrompt(delay: Double = 0.45) {
         listenAwaitingGuess = false
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.mode == .listen else { return }
+            self.pickNextListenTarget()
+            self.playListenTargetBlind()
+        }
+        playbackWorkItems.append(work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func pickNextListenTarget() {
         let pool = activeKochLetters
         let weights = currentLetterWeights()
 
@@ -446,16 +470,10 @@ final class MorseViewModel: ObservableObject {
             }
         }
         listenTarget = chosen
-
-        let work = DispatchWorkItem { [weak self] in
-            self?.playListenTargetBlind()
-        }
-        playbackWorkItems.append(work)
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     func replayListenTarget() {
-        guard mode == .listen else { return }
+        guard mode == .listen, listenAwaitingGuess else { return }
         playListenTargetBlind()
     }
 
@@ -464,6 +482,7 @@ final class MorseViewModel: ObservableObject {
         stopPlayback()
         currentPath = ""
         errorPath = nil
+        statusOverride = nil
         listenAwaitingGuess = true
         listenPromptTime = CFAbsoluteTimeGetCurrent()
         playSequence(code: code, illuminate: false, kochSpeed: true)
@@ -477,16 +496,17 @@ final class MorseViewModel: ObservableObject {
         }
     }
 
-    private func submitListenGuess(node: MorseNode) {
+    func submitListenGuess(node: MorseNode) {
         guard listenAwaitingGuess else { return }
         listenAwaitingGuess = false
         stopPlayback()
 
         let reactionSec = CFAbsoluteTimeGetCurrent() - listenPromptTime
         let guessedLetter = node.letter
+        let expectedLetter = listenTarget
 
-        if guessedLetter == listenTarget {
-            recordLetterResult(listenTarget, hit: true)
+        if guessedLetter == expectedLetter {
+            recordLetterResult(expectedLetter, hit: true)
             listenStreak += 1
             recentListenResults.append(true)
             if recentListenResults.count > 10 { recentListenResults.removeFirst() }
@@ -512,24 +532,32 @@ final class MorseViewModel: ObservableObject {
                 nextListenPrompt(delay: 0.55)
             }
         } else {
-            recordLetterResult(listenTarget, hit: false)
+            recordLetterResult(expectedLetter, hit: false)
             listenStreak = 0
             recentListenResults.append(false)
             if recentListenResults.count > 10 { recentListenResults.removeFirst() }
 
             haptics.error()
             errorPath = node.id
-            statusOverride = "✗ \(guessedLetter)  —  was \(listenTarget)"
+            statusOverride = "✗ \(guessedLetter)  —  was \(expectedLetter)"
 
+            // Capture the missed letter's code locally so it cannot race with the next prompt
+            let missedCode = MorseBoardData.codeByLetter[expectedLetter]
             let revealWork = DispatchWorkItem { [weak self] in
-                guard let self, let correctCode = MorseBoardData.codeByLetter[self.listenTarget] else { return }
+                guard let self, self.mode == .listen else { return }
                 self.errorPath = nil
-                self.playSequence(code: correctCode, illuminate: true, kochSpeed: true)
+                if let missedCode {
+                    self.lastRevealedCode = missedCode
+                    self.playSequence(code: missedCode, illuminate: true, kochSpeed: true) { [weak self] in
+                        guard let self, self.mode == .listen else { return }
+                        self.nextListenPrompt(delay: self.listenPostRevealNextDelay)
+                    }
+                } else {
+                    self.nextListenPrompt(delay: self.listenPostRevealNextDelay)
+                }
             }
             playbackWorkItems.append(revealWork)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: revealWork)
-
-            nextListenPrompt(delay: 1.35)
+            DispatchQueue.main.asyncAfter(deadline: .now() + listenMissRevealDelay, execute: revealWork)
         }
     }
 
@@ -607,7 +635,12 @@ final class MorseViewModel: ObservableObject {
 
     // MARK: - Playback
 
-    func playSequence(code: String, illuminate: Bool, kochSpeed: Bool = false) {
+    func playSequence(
+        code: String,
+        illuminate: Bool,
+        kochSpeed: Bool = false,
+        onComplete: (() -> Void)? = nil
+    ) {
         stopPlayback()
         cancelCommit()
         if illuminate {
@@ -615,8 +648,10 @@ final class MorseViewModel: ObservableObject {
         }
         errorPath = nil
 
-        guard let node = MorseBoardData.nodeByCode[code] else { return }
-        // Standard PARIS WPM formula: dot duration = 1.2 / WPM seconds
+        guard let node = MorseBoardData.nodeByCode[code] else {
+            onComplete?()
+            return
+        }
         let dotSec = kochSpeed
             ? max(0.04, 1.2 / max(10.0, listenWPM))
             : max(0.06, (dashThresholdMs / 1000.0) * 0.5)
@@ -658,16 +693,20 @@ final class MorseViewModel: ObservableObject {
             offset += dur + gapSec
         }
 
-        if illuminate {
-            let clearWork = DispatchWorkItem { [weak self] in
+        if illuminate || onComplete != nil {
+            let finishDelay = illuminate ? offset + 0.35 : offset
+            let finishWork = DispatchWorkItem { [weak self] in
                 guard let self else { return }
-                self.currentPath = ""
-                if self.mode != .listen {
-                    self.statusOverride = nil
+                if illuminate {
+                    self.currentPath = ""
+                    if self.mode != .listen {
+                        self.statusOverride = nil
+                    }
                 }
+                onComplete?()
             }
-            playbackWorkItems.append(clearWork)
-            DispatchQueue.main.asyncAfter(deadline: .now() + offset + 0.35, execute: clearWork)
+            playbackWorkItems.append(finishWork)
+            DispatchQueue.main.asyncAfter(deadline: .now() + finishDelay, execute: finishWork)
         }
     }
 
@@ -697,7 +736,6 @@ final class MorseViewModel: ObservableObject {
                 recordLetterResult(target, hit: true)
                 drillStreak += 1
 
-                // Net response time excludes the post-letter commit pause
                 let netResponseSec = max(0.0, drillLastReleaseTime - drillLetterPromptTime)
                 let isFast = netResponseSec <= MorseBoardData.targetResponseTime(forCode: committedCode)
                 let basePts = isFast ? 15 : 10

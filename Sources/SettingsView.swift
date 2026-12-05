@@ -70,7 +70,7 @@ struct SettingsView: View {
                 Section("Training Wheels") {
                     Toggle("Auto-Fading Mastery", isOn: $viewModel.autoFadeMastery)
                         .tint(ledGreen)
-                    Text("Letters with ≥85% accuracy (5+ tries) fade out on the PCB so you rely on memory. Mastered: \(viewModel.masteredCount)/26.")
+                    Text("In Free & Drill modes, letters with ≥85% accuracy (5+ tries) fade out on the PCB. Mastered: \(viewModel.masteredCount)/26.")
                         .font(.caption)
                         .foregroundColor(.secondary)
 
