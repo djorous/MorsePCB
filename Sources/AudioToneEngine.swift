@@ -1,20 +1,24 @@
 import AVFoundation
 import os
 
+/// Loud, low-latency sine-wave generator using AVAudioEngine with live pitch control.
+/// Bypasses the iPhone silent switch via `.playback` audio session category.
 final class AudioToneEngine {
     private let engine = AVAudioEngine()
     private var sourceNode: AVAudioSourceNode?
     private let stateLock = OSAllocatedUnfairLock(initialState: ToneState())
+    private var sampleRate: Double = 44100.0
 
     private struct ToneState {
         var targetGain: Float = 0.0
         var currentGain: Float = 0.0
         var phase: Double = 0.0
+        var phaseIncrement: Double = 2.0 * Double.pi * 720.0 / 44100.0
     }
 
-    init() {
+    init(initialFrequency: Double = 720.0) {
         configureAudioSession()
-        setupEngine()
+        setupEngine(initialFrequency: initialFrequency)
     }
 
     private func configureAudioSession() {
@@ -28,17 +32,19 @@ final class AudioToneEngine {
         }
     }
 
-    private func setupEngine() {
+    private func setupEngine(initialFrequency: Double) {
         let outputFormat = engine.outputNode.outputFormat(forBus: 0)
-        let sampleRate = outputFormat.sampleRate > 0 ? outputFormat.sampleRate : 44100.0
-        let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)
-            ?? outputFormat
+        let sr = outputFormat.sampleRate > 0 ? outputFormat.sampleRate : 44100.0
+        self.sampleRate = sr
+        let format = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 1) ?? outputFormat
 
-        let frequency = 650.0
         let twoPi = 2.0 * Double.pi
-        let phaseIncrement = twoPi * frequency / sampleRate
-        let rampStep = Float(1.0 / (sampleRate * 0.005))
-        let maxVolume: Float = 0.45
+        stateLock.withLock {
+            $0.phaseIncrement = twoPi * initialFrequency / sr
+        }
+
+        let rampStep = Float(1.0 / (sr * 0.004)) // 4 ms anti-click ramp
+        let maxVolume: Float = 0.92
         let lock = self.stateLock
 
         let node = AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
@@ -55,7 +61,7 @@ final class AudioToneEngine {
                         ? Float(sin(state.phase)) * state.currentGain * maxVolume
                         : 0.0
 
-                    state.phase += phaseIncrement
+                    state.phase += state.phaseIncrement
                     if state.phase >= twoPi {
                         state.phase -= twoPi
                     }
@@ -73,6 +79,12 @@ final class AudioToneEngine {
         engine.attach(node)
         engine.connect(node, to: engine.mainMixerNode, format: format)
         engine.prepare()
+    }
+
+    func setFrequency(_ hz: Double) {
+        let clamped = max(300.0, min(1200.0, hz))
+        let inc = 2.0 * Double.pi * clamped / sampleRate
+        stateLock.withLock { $0.phaseIncrement = inc }
     }
 
     private func ensureRunning() {

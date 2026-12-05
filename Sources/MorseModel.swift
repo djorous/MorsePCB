@@ -22,8 +22,34 @@ struct MorseNode: Identifiable {
 }
 
 enum TrainerMode: String, CaseIterable {
-    case free = "Free Key"
+    case free = "Free"
     case drill = "Drill"
+    case listen = "Listen"
+}
+
+struct LetterStat: Codable {
+    var hits: Int = 0
+    var misses: Int = 0
+
+    var total: Int { hits + misses }
+
+    var accuracy: Double {
+        guard total > 0 else { return 0.0 }
+        return Double(hits) / Double(total)
+    }
+
+    /// Mastery threshold for Auto-Fading Mastery: >= 85% accuracy over at least 5 attempts.
+    var isMastered: Bool {
+        total >= 5 && accuracy >= 0.85
+    }
+
+    /// Higher weight = needs more practice (unseen or high miss rate).
+    var practiceWeight: Double {
+        if total == 0 { return 2.5 }
+        let missRate = Double(misses) / Double(total)
+        let rarityBonus = max(0.0, 1.2 - Double(total) * 0.08)
+        return 1.0 + (missRate * 3.0) + rarityBonus
+    }
 }
 
 enum MorseBoardData {
@@ -75,9 +101,16 @@ enum MorseBoardData {
         uniqueKeysWithValues: nodes.map { ($0.letter, $0.id) }
     )
 
-    /// Returns true if no valid letter extends `code` (so we can commit immediately with 0ms wait).
     static func isLeafCode(_ code: String) -> Bool {
         nodeByCode[code + "."] == nil && nodeByCode[code + "-"] == nil
+    }
+
+    /// Target net response time (seconds) for fast-response bonus in Drill mode.
+    /// Scales fairly with dot/dash count and excludes the post-letter commit pause.
+    static func targetResponseTime(forCode code: String) -> Double {
+        let dots = Double(code.filter { $0 == "." }.count)
+        let dashes = Double(code.filter { $0 == "-" }.count)
+        return 1.0 + (dots * 0.15) + (dashes * 0.35)
     }
 
     static func formatMorse(_ code: String) -> String {
@@ -88,10 +121,44 @@ enum MorseBoardData {
 
 @MainActor
 final class MorseViewModel: ObservableObject {
-    private static let highScoreKey = "morse_pcb_high_score"
+    private static let drillHighScoreKey = "morse_pcb_high_score"
+    private static let listenHighScoreKey = "morse_pcb_listen_high_score"
+    private static let kochLevelKey = "morse_pcb_koch_level"
+    private static let letterStatsKey = "morse_pcb_letter_stats"
+
+    private static let dashThresholdKey = "morse_pcb_dash_threshold_ms"
+    private static let commitDelayKey = "morse_pcb_commit_delay_ms"
+    private static let listenWpmKey = "morse_pcb_listen_wpm"
+    private static let tonePitchKey = "morse_pcb_tone_pitch_hz"
+    private static let autoFadeMasteryKey = "morse_pcb_auto_fade_mastery"
+    private static let noPCBDrillKey = "morse_pcb_no_pcb_drill"
 
     @Published var mode: TrainerMode = .free
-    @Published var dashThresholdMs: Double = 180
+    @Published var isBlindMode: Bool = false
+
+    // Persisted Settings
+    @Published var dashThresholdMs: Double {
+        didSet { UserDefaults.standard.set(dashThresholdMs, forKey: Self.dashThresholdKey) }
+    }
+    @Published var commitDelayMs: Double {
+        didSet { UserDefaults.standard.set(commitDelayMs, forKey: Self.commitDelayKey) }
+    }
+    @Published var listenWPM: Double {
+        didSet { UserDefaults.standard.set(listenWPM, forKey: Self.listenWpmKey) }
+    }
+    @Published var tonePitchHz: Double {
+        didSet {
+            UserDefaults.standard.set(tonePitchHz, forKey: Self.tonePitchKey)
+            audio.setFrequency(tonePitchHz)
+        }
+    }
+    @Published var autoFadeMastery: Bool {
+        didSet { UserDefaults.standard.set(autoFadeMastery, forKey: Self.autoFadeMasteryKey) }
+    }
+    @Published var noPCBDrill: Bool {
+        didSet { UserDefaults.standard.set(noPCBDrill, forKey: Self.noPCBDrillKey) }
+    }
+
     @Published var currentPath: String = ""
     @Published var decodedOutput: String = ""
 
@@ -99,16 +166,36 @@ final class MorseViewModel: ObservableObject {
     @Published var drillWord: String = "SOS"
     @Published var drillLetterIndex: Int = 0
     @Published var wordsCompleted: Int = 0
-    @Published var score: Int = 0
-    @Published var highScore: Int = UserDefaults.standard.integer(forKey: highScoreKey)
-    @Published var streak: Int = 0
+    @Published var drillLives: Int = 3
+    @Published var drillGameOver: Bool = false
+    @Published var drillScore: Int = 0
+    @Published var drillHighScore: Int
+    @Published var drillStreak: Int = 0
+    @Published var tempRevealPCB: Bool = false
+    private var usedWordsInRun: Set<String> = []
+    private var drillLetterPromptTime: CFAbsoluteTime = 0
+    private var drillLastReleaseTime: CFAbsoluteTime = 0
 
+    // Listen Mode State (Koch Method)
+    @Published var kochLevel: Int
+    @Published var listenTarget: String = "K"
+    @Published var listenScore: Int = 0
+    @Published var listenHighScore: Int
+    @Published var listenStreak: Int = 0
+    @Published var listenAwaitingGuess: Bool = false
+    @Published var recentListenResults: [Bool] = []
+    private var listenPromptTime: CFAbsoluteTime = 0
+
+    // Persisted per-letter stats
+    @Published private(set) var letterStats: [String: LetterStat] = [:]
+
+    // Shared UI feedback
     @Published var statusOverride: String? = nil
     @Published var errorPath: String? = nil
     @Published var isPressing: Bool = false
     @Published var holdProgress: Double = 0.0
 
-    private let audio = AudioToneEngine()
+    private let audio: AudioToneEngine
     private let haptics = HapticEngine()
 
     private var pressStartTime: CFAbsoluteTime = 0
@@ -117,20 +204,65 @@ final class MorseViewModel: ObservableObject {
     private var playbackWorkItems: [DispatchWorkItem] = []
     private var holdTimer: Timer?
 
-    /// Current word length: starts at 3, adds +1 every 10 completed words (up to 7).
+    init() {
+        let ud = UserDefaults.standard
+        let savedDash = ud.double(forKey: Self.dashThresholdKey)
+        let savedCommit = ud.double(forKey: Self.commitDelayKey)
+        let savedWPM = ud.double(forKey: Self.listenWpmKey)
+        let savedPitch = ud.double(forKey: Self.tonePitchKey)
+        let savedKoch = ud.integer(forKey: Self.kochLevelKey)
+
+        self.dashThresholdMs = savedDash > 0 ? savedDash : 180
+        self.commitDelayMs = savedCommit > 0 ? savedCommit : 450
+        self.listenWPM = savedWPM > 0 ? savedWPM : 20
+        self.tonePitchHz = savedPitch > 0 ? savedPitch : 720
+        self.autoFadeMastery = ud.bool(forKey: Self.autoFadeMasteryKey)
+        self.noPCBDrill = ud.bool(forKey: Self.noPCBDrillKey)
+
+        self.drillHighScore = ud.integer(forKey: Self.drillHighScoreKey)
+        self.listenHighScore = ud.integer(forKey: Self.listenHighScoreKey)
+        self.kochLevel = max(2, min(26, savedKoch == 0 ? 2 : savedKoch))
+
+        self.audio = AudioToneEngine(initialFrequency: savedPitch > 0 ? savedPitch : 720)
+        loadLetterStats()
+    }
+
+    // MARK: - Computed Properties
+
     var currentWordLength: Int {
         min(WordDictionary.maxLength, WordDictionary.minLength + (wordsCompleted / 10))
     }
 
-    /// Progress within the current 10-word tier (1...10).
     var wordInTier: Int {
         (wordsCompleted % 10) + 1
     }
 
-    var currentTargetLetter: String {
+    var currentDrillLetter: String {
         let chars = Array(drillWord)
         guard drillLetterIndex < chars.count else { return "" }
         return String(chars[drillLetterIndex])
+    }
+
+    var activeKochLetters: [String] {
+        Array(WordDictionary.kochOrder.prefix(max(2, min(26, kochLevel))))
+    }
+
+    var kochAccuracyPercent: Int {
+        guard !recentListenResults.isEmpty else { return 0 }
+        let hits = recentListenResults.filter { $0 }.count
+        return Int((Double(hits) / Double(recentListenResults.count)) * 100.0)
+    }
+
+    var masteredCount: Int {
+        letterStats.values.filter { $0.isMastered }.count
+    }
+
+    func isLetterMastered(_ letter: String) -> Bool {
+        letterStats[letter]?.isMastered ?? false
+    }
+
+    var shouldHidePCBInDrill: Bool {
+        mode == .drill && noPCBDrill && !tempRevealPCB
     }
 
     var activePrefixes: Set<String> {
@@ -143,10 +275,15 @@ final class MorseViewModel: ObservableObject {
     }
 
     var readoutLabel: String {
-        if mode == .free {
-            return "DECODED OUTPUT"
-        } else {
-            return "LVL \(currentWordLength - 2) (\(currentWordLength)L • \(wordInTier)/10)  •  SCORE \(score)  •  BEST \(highScore)"
+        switch mode {
+        case .free:
+            return isBlindMode ? "DECODED OUTPUT  •  BLIND PCB" : "DECODED OUTPUT"
+        case .drill:
+            let hearts = String(repeating: "♥", count: max(0, drillLives)) + String(repeating: "♡", count: max(0, 3 - drillLives))
+            return "\(hearts)  L\(currentWordLength - 2)(\(wordInTier)/10)  •  \(drillScore)  •  BEST \(drillHighScore)"
+        case .listen:
+            let acc = recentListenResults.isEmpty ? "--%" : "\(kochAccuracyPercent)%"
+            return "KOCH \(kochLevel)/26 (\(acc))  •  \(listenScore)  •  BEST \(listenHighScore)"
         }
     }
 
@@ -154,12 +291,21 @@ final class MorseViewModel: ObservableObject {
         if let override = statusOverride {
             return override
         }
+        if mode == .listen {
+            return "Active: " + activeKochLetters.joined(separator: " ")
+        }
         return MorseBoardData.formatMorse(currentPath)
     }
 
     var actionButtonTitle: String {
-        mode == .free ? "Clear" : "Hint"
+        switch mode {
+        case .free: return "Clear"
+        case .drill: return drillGameOver ? "Retry" : "Hint"
+        case .listen: return "Reset"
+        }
     }
+
+    // MARK: - Mode Switching & Settings Actions
 
     func switchMode(to newMode: TrainerMode) {
         guard mode != newMode else { return }
@@ -169,37 +315,235 @@ final class MorseViewModel: ObservableObject {
         currentPath = ""
         errorPath = nil
         statusOverride = nil
-        if newMode == .drill {
+        tempRevealPCB = false
+
+        switch newMode {
+        case .free:
+            break
+        case .drill:
             resetDrillGame()
+        case .listen:
+            startListenSession()
         }
     }
 
-    func resetDrillGame() {
-        wordsCompleted = 0
-        score = 0
-        streak = 0
-        drillLetterIndex = 0
-        drillWord = WordDictionary.randomWord(length: WordDictionary.minLength, excluding: "")
+    func toggleBlindMode() {
+        isBlindMode.toggle()
+        haptics.keyUp()
+    }
+
+    func resetMasteryStats() {
+        letterStats.removeAll()
+        saveLetterStats()
     }
 
     func performPrimaryAction() {
-        if mode == .free {
+        switch mode {
+        case .free:
             stopPlayback()
             cancelCommit()
             decodedOutput = ""
             currentPath = ""
             errorPath = nil
             statusOverride = nil
-        } else {
-            // Hint plays the current target letter and resets streak multiplier
-            streak = 0
-            if let code = MorseBoardData.codeByLetter[currentTargetLetter] {
-                playSequence(code: code)
+        case .drill:
+            if drillGameOver {
+                resetDrillGame()
+            } else {
+                drillStreak = 0
+                if let code = MorseBoardData.codeByLetter[currentDrillLetter] {
+                    if noPCBDrill {
+                        brieflyRevealPCB(duration: 1.6)
+                    }
+                    playSequence(code: code, illuminate: true)
+                }
             }
+        case .listen:
+            kochLevel = 2
+            UserDefaults.standard.set(kochLevel, forKey: Self.kochLevelKey)
+            listenScore = 0
+            listenStreak = 0
+            recentListenResults = []
+            startListenSession()
         }
     }
 
+    private func brieflyRevealPCB(duration: Double) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            tempRevealPCB = true
+        }
+        let hideWork = DispatchWorkItem { [weak self] in
+            withAnimation(.easeInOut(duration: 0.2)) {
+                self?.tempRevealPCB = false
+            }
+        }
+        playbackWorkItems.append(hideWork)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: hideWork)
+    }
+
+    // MARK: - Drill Game Logic
+
+    func resetDrillGame() {
+        stopPlayback()
+        cancelCommit()
+        wordsCompleted = 0
+        drillScore = 0
+        drillStreak = 0
+        drillLives = 3
+        drillGameOver = false
+        drillLetterIndex = 0
+        tempRevealPCB = false
+        usedWordsInRun.removeAll()
+        currentPath = ""
+        errorPath = nil
+        statusOverride = nil
+        pickNextDrillWord()
+    }
+
+    private func pickNextDrillWord() {
+        let weights = currentLetterWeights()
+        let next = WordDictionary.pickBalancedWord(
+            length: currentWordLength,
+            usedWords: usedWordsInRun,
+            letterWeights: weights
+        )
+        usedWordsInRun.insert(next)
+        drillWord = next
+        drillLetterIndex = 0
+        drillLetterPromptTime = CFAbsoluteTimeGetCurrent()
+    }
+
+    // MARK: - Listen (Koch) Mode Logic
+
+    func startListenSession() {
+        stopPlayback()
+        cancelCommit()
+        currentPath = ""
+        errorPath = nil
+        statusOverride = nil
+        nextListenPrompt(delay: 0.25)
+    }
+
+    func nextListenPrompt(delay: Double = 0.45) {
+        listenAwaitingGuess = false
+        let pool = activeKochLetters
+        let weights = currentLetterWeights()
+
+        var totalWeight = 0.0
+        let weightedPool: [(String, Double)] = pool.map { ch in
+            let w = (weights[ch] ?? 1.5) * (ch == listenTarget && pool.count > 1 ? 0.35 : 1.0)
+            totalWeight += w
+            return (ch, w)
+        }
+
+        var roll = Double.random(in: 0..<max(0.001, totalWeight))
+        var chosen = pool.first ?? "K"
+        for (ch, w) in weightedPool {
+            roll -= w
+            if roll <= 0 {
+                chosen = ch
+                break
+            }
+        }
+        listenTarget = chosen
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.playListenTargetBlind()
+        }
+        playbackWorkItems.append(work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func replayListenTarget() {
+        guard mode == .listen else { return }
+        playListenTargetBlind()
+    }
+
+    private func playListenTargetBlind() {
+        guard let code = MorseBoardData.codeByLetter[listenTarget] else { return }
+        stopPlayback()
+        currentPath = ""
+        errorPath = nil
+        listenAwaitingGuess = true
+        listenPromptTime = CFAbsoluteTimeGetCurrent()
+        playSequence(code: code, illuminate: false, kochSpeed: true)
+    }
+
+    func handleBoardNodeTap(node: MorseNode) {
+        if mode == .listen {
+            submitListenGuess(node: node)
+        } else {
+            playSequence(code: node.id, illuminate: true)
+        }
+    }
+
+    private func submitListenGuess(node: MorseNode) {
+        guard listenAwaitingGuess else { return }
+        listenAwaitingGuess = false
+        stopPlayback()
+
+        let reactionSec = CFAbsoluteTimeGetCurrent() - listenPromptTime
+        let guessedLetter = node.letter
+
+        if guessedLetter == listenTarget {
+            recordLetterResult(listenTarget, hit: true)
+            listenStreak += 1
+            recentListenResults.append(true)
+            if recentListenResults.count > 10 { recentListenResults.removeFirst() }
+
+            let fastBonus = reactionSec < 1.5 ? 15 : 10
+            let mult = min(5, 1 + (listenStreak / 5))
+            let blindMult = isBlindMode ? 2 : 1
+            let pts = fastBonus * mult * blindMult
+            addListenScore(pts)
+
+            currentPath = node.id
+            haptics.success()
+
+            if recentListenResults.count == 10 && kochAccuracyPercent >= 90 && kochLevel < 26 {
+                kochLevel += 1
+                UserDefaults.standard.set(kochLevel, forKey: Self.kochLevelKey)
+                recentListenResults.removeAll()
+                let unlocked = WordDictionary.kochOrder[kochLevel - 1]
+                statusOverride = "UNLOCKED '\(unlocked)'!  +\(pts)"
+                nextListenPrompt(delay: 1.0)
+            } else {
+                statusOverride = reactionSec < 1.5 ? "⚡ \(guessedLetter)  +\(pts)" : "✓ \(guessedLetter)  +\(pts)"
+                nextListenPrompt(delay: 0.55)
+            }
+        } else {
+            recordLetterResult(listenTarget, hit: false)
+            listenStreak = 0
+            recentListenResults.append(false)
+            if recentListenResults.count > 10 { recentListenResults.removeFirst() }
+
+            haptics.error()
+            errorPath = node.id
+            statusOverride = "✗ \(guessedLetter)  —  was \(listenTarget)"
+
+            let revealWork = DispatchWorkItem { [weak self] in
+                guard let self, let correctCode = MorseBoardData.codeByLetter[self.listenTarget] else { return }
+                self.errorPath = nil
+                self.playSequence(code: correctCode, illuminate: true, kochSpeed: true)
+            }
+            playbackWorkItems.append(revealWork)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: revealWork)
+
+            nextListenPrompt(delay: 1.35)
+        }
+    }
+
+    // MARK: - Keyer Input
+
     func startKey() {
+        if mode == .listen {
+            replayListenTarget()
+            return
+        }
+        if mode == .drill && drillGameOver {
+            resetDrillGame()
+            return
+        }
         guard !isPressing else { return }
         stopPlayback()
         cancelCommit()
@@ -238,7 +582,9 @@ final class MorseViewModel: ObservableObject {
         holdTimer = nil
         holdProgress = 0.0
 
-        let durationMs = (CFAbsoluteTimeGetCurrent() - pressStartTime) * 1000.0
+        let now = CFAbsoluteTimeGetCurrent()
+        let durationMs = (now - pressStartTime) * 1000.0
+        drillLastReleaseTime = now
         audio.toneOff()
         haptics.keyUp()
 
@@ -248,7 +594,6 @@ final class MorseViewModel: ObservableObject {
         if MorseBoardData.nodeByCode[nextPath] != nil {
             currentPath = nextPath
             if MorseBoardData.isLeafCode(nextPath) {
-                // Leaf node (e.g. O, H, V, F, L, P, J, B, X, C, Y, Z, Q): commit immediately after a brief visual flash
                 scheduleCommit(delayOverride: 0.14)
             } else {
                 scheduleCommit(delayOverride: nil)
@@ -260,18 +605,27 @@ final class MorseViewModel: ObservableObject {
         }
     }
 
-    func playSequence(code: String) {
+    // MARK: - Playback
+
+    func playSequence(code: String, illuminate: Bool, kochSpeed: Bool = false) {
         stopPlayback()
         cancelCommit()
-        currentPath = ""
+        if illuminate {
+            currentPath = ""
+        }
         errorPath = nil
 
         guard let node = MorseBoardData.nodeByCode[code] else { return }
-        let dotSec = max(0.07, (dashThresholdMs / 1000.0) * 0.5)
+        // Standard PARIS WPM formula: dot duration = 1.2 / WPM seconds
+        let dotSec = kochSpeed
+            ? max(0.04, 1.2 / max(10.0, listenWPM))
+            : max(0.06, (dashThresholdMs / 1000.0) * 0.5)
         let dashSec = dotSec * 3.0
         let gapSec = dotSec
 
-        statusOverride = "\(MorseBoardData.formatMorse(code)) (\(node.letter))"
+        if illuminate && mode != .listen {
+            statusOverride = "\(MorseBoardData.formatMorse(code)) (\(node.letter))"
+        }
 
         var offset: Double = 0.0
         var built = ""
@@ -283,9 +637,13 @@ final class MorseViewModel: ObservableObject {
 
             let onWork = DispatchWorkItem { [weak self] in
                 guard let self else { return }
-                self.currentPath = stepPath
+                if illuminate {
+                    self.currentPath = stepPath
+                }
                 self.audio.toneOn()
-                self.haptics.keyDown()
+                if illuminate {
+                    self.haptics.keyDown()
+                }
             }
             let offWork = DispatchWorkItem { [weak self] in
                 guard let self else { return }
@@ -300,19 +658,24 @@ final class MorseViewModel: ObservableObject {
             offset += dur + gapSec
         }
 
-        let clearWork = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.currentPath = ""
-            self.statusOverride = nil
+        if illuminate {
+            let clearWork = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.currentPath = ""
+                if self.mode != .listen {
+                    self.statusOverride = nil
+                }
+            }
+            playbackWorkItems.append(clearWork)
+            DispatchQueue.main.asyncAfter(deadline: .now() + offset + 0.35, execute: clearWork)
         }
-        playbackWorkItems.append(clearWork)
-        DispatchQueue.main.asyncAfter(deadline: .now() + offset + 0.40, execute: clearWork)
     }
+
+    // MARK: - Commit Logic
 
     private func scheduleCommit(delayOverride: Double?) {
         cancelCommit()
-        // Snappy ~450ms inter-letter pause at 180ms threshold (scales with slider)
-        let delay = delayOverride ?? max(0.36, (dashThresholdMs / 1000.0) * 2.5)
+        let delay = delayOverride ?? max(0.25, commitDelayMs / 1000.0)
         let work = DispatchWorkItem { [weak self] in
             self?.commitCurrentPath()
         }
@@ -323,32 +686,40 @@ final class MorseViewModel: ObservableObject {
     private func commitCurrentPath() {
         guard !currentPath.isEmpty, let node = MorseBoardData.nodeByCode[currentPath] else { return }
         let letter = node.letter
+        let committedCode = currentPath
 
         if mode == .free {
             decodedOutput = String((decodedOutput + letter).suffix(24))
             currentPath = ""
-        } else {
-            let target = currentTargetLetter
+        } else if mode == .drill {
+            let target = currentDrillLetter
             if letter == target {
-                streak += 1
-                let multiplier = min(5, 1 + (streak / 5))
-                let letterPoints = 10 * multiplier
-                addScore(letterPoints)
+                recordLetterResult(target, hit: true)
+                drillStreak += 1
+
+                // Net response time excludes the post-letter commit pause
+                let netResponseSec = max(0.0, drillLastReleaseTime - drillLetterPromptTime)
+                let isFast = netResponseSec <= MorseBoardData.targetResponseTime(forCode: committedCode)
+                let basePts = isFast ? 15 : 10
+                let mult = min(5, 1 + (drillStreak / 5))
+                let hardMult = (isBlindMode || noPCBDrill) ? 2 : 1
+                let letterPoints = basePts * mult * hardMult
+                addDrillScore(letterPoints)
                 currentPath = ""
 
                 if drillLetterIndex + 1 < drillWord.count {
                     drillLetterIndex += 1
-                    statusOverride = "✓ \(letter)  +\(letterPoints)"
+                    drillLetterPromptTime = CFAbsoluteTimeGetCurrent()
+                    statusOverride = isFast ? "⚡ \(letter)  +\(letterPoints)" : "✓ \(letter)  +\(letterPoints)"
                     let clearWork = DispatchWorkItem { [weak self] in
                         self?.statusOverride = nil
                     }
                     playbackWorkItems.append(clearWork)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: clearWork)
                 } else {
-                    // Word completed!
                     let completedLen = drillWord.count
-                    let wordBonus = 50 * completedLen
-                    addScore(wordBonus)
+                    let wordBonus = 50 * completedLen * hardMult
+                    addDrillScore(wordBonus)
                     wordsCompleted += 1
                     haptics.success()
 
@@ -359,30 +730,84 @@ final class MorseViewModel: ObservableObject {
 
                     let nextWordWork = DispatchWorkItem { [weak self] in
                         guard let self else { return }
-                        self.drillLetterIndex = 0
-                        self.drillWord = WordDictionary.randomWord(
-                            length: self.currentWordLength,
-                            excluding: self.drillWord
-                        )
+                        self.pickNextDrillWord()
                         self.statusOverride = nil
                     }
                     playbackWorkItems.append(nextWordWork)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + (leveledUp ? 0.95 : 0.45), execute: nextWordWork)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + (leveledUp ? 0.90 : 0.42), execute: nextWordWork)
                 }
             } else {
-                streak = 0
+                recordLetterResult(target, hit: false)
+                drillStreak = 0
+                drillLives = max(0, drillLives - 1)
                 let wrong = currentPath
                 currentPath = ""
-                triggerErrorFlash(path: wrong, message: "✗ Got \(letter) (need \(target))")
+
+                if drillLives == 0 {
+                    drillGameOver = true
+                    haptics.error()
+                    errorPath = wrong
+                    statusOverride = "GAME OVER • TAP PAD TO RETRY"
+                    let clearErr = DispatchWorkItem { [weak self] in
+                        self?.errorPath = nil
+                    }
+                    playbackWorkItems.append(clearErr)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: clearErr)
+                } else {
+                    if noPCBDrill, let correctCode = MorseBoardData.codeByLetter[target] {
+                        brieflyRevealPCB(duration: 1.4)
+                        playSequence(code: correctCode, illuminate: true)
+                    }
+                    triggerErrorFlash(path: wrong, message: "✗ Got \(letter) (need \(target))")
+                }
             }
         }
     }
 
-    private func addScore(_ points: Int) {
-        score += points
-        if score > highScore {
-            highScore = score
-            UserDefaults.standard.set(highScore, forKey: Self.highScoreKey)
+    // MARK: - Persistence & Helpers
+
+    private func addDrillScore(_ points: Int) {
+        drillScore += points
+        if drillScore > drillHighScore {
+            drillHighScore = drillScore
+            UserDefaults.standard.set(drillHighScore, forKey: Self.drillHighScoreKey)
+        }
+    }
+
+    private func addListenScore(_ points: Int) {
+        listenScore += points
+        if listenScore > listenHighScore {
+            listenHighScore = listenScore
+            UserDefaults.standard.set(listenHighScore, forKey: Self.listenHighScoreKey)
+        }
+    }
+
+    private func recordLetterResult(_ letter: String, hit: Bool) {
+        var stat = letterStats[letter] ?? LetterStat()
+        if hit { stat.hits += 1 } else { stat.misses += 1 }
+        letterStats[letter] = stat
+        saveLetterStats()
+    }
+
+    private func currentLetterWeights() -> [String: Double] {
+        var weights: [String: Double] = [:]
+        for ch in WordDictionary.kochOrder {
+            weights[ch] = (letterStats[ch] ?? LetterStat()).practiceWeight
+        }
+        return weights
+    }
+
+    private func loadLetterStats() {
+        guard let data = UserDefaults.standard.data(forKey: Self.letterStatsKey),
+              let decoded = try? JSONDecoder().decode([String: LetterStat].self, from: data) else {
+            return
+        }
+        letterStats = decoded
+    }
+
+    private func saveLetterStats() {
+        if let data = try? JSONEncoder().encode(letterStats) {
+            UserDefaults.standard.set(data, forKey: Self.letterStatsKey)
         }
     }
 

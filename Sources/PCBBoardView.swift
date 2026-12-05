@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-private struct KeyPadTouchOverlay: UIViewRepresentable {
+struct KeyPadTouchOverlay: UIViewRepresentable {
     let onDown: () -> Void
     let onUp: () -> Void
 
@@ -59,6 +59,7 @@ struct PCBBoardView: View {
             )
             let boardW = MorseBoardData.logicalWidth * scale
             let boardH = MorseBoardData.logicalHeight * scale
+            let activeKochSet = Set(viewModel.activeKochLetters)
 
             ZStack(alignment: .topLeading) {
                 // Outer metallic rim
@@ -148,8 +149,10 @@ struct PCBBoardView: View {
 
                         let isError = viewModel.errorPath == node.id
                         let isActive = activeSet.contains(node.id)
+                        let isFadedMastery = viewModel.autoFadeMastery && viewModel.isLetterMastered(node.letter)
 
-                        let color: Color = isError ? ledRed : (isActive ? ledGreen : traceColor)
+                        let baseTrace = (viewModel.isBlindMode || isFadedMastery) ? traceColor.opacity(0.20) : traceColor
+                        let color: Color = isError ? ledRed : (isActive ? ledGreen : baseTrace)
                         let width: CGFloat = (isActive || isError ? 2.8 : 2.2) * scale
 
                         if isActive || isError {
@@ -177,6 +180,8 @@ struct PCBBoardView: View {
                     let isActive = viewModel.currentPath == node.id
                     let isVisited = !isActive && viewModel.activePrefixes.contains(node.id)
                     let isError = viewModel.errorPath == node.id
+                    let isLockedInListen = viewModel.mode == .listen && !activeKochSet.contains(node.letter)
+                    let isFadedMastery = viewModel.autoFadeMastery && viewModel.isLetterMastered(node.letter) && !isActive && !isError
 
                     let fillColor: Color = {
                         if isError { return ledRed }
@@ -189,7 +194,7 @@ struct PCBBoardView: View {
                         if isError { return Color(hex: 0xFFC2BE) }
                         if isActive { return Color(hex: 0xBAFFC9) }
                         if isVisited { return ledVisitedStroke }
-                        return traceColor
+                        return (isLockedInListen || isFadedMastery) ? traceColor.opacity(0.25) : traceColor
                     }()
 
                     Group {
@@ -217,24 +222,40 @@ struct PCBBoardView: View {
                                 .frame(width: 13 * scale, height: 30 * scale)
                         }
                     }
+                    .opacity(isLockedInListen ? 0.35 : (isFadedMastery ? 0.28 : 1.0))
                     .shadow(
                         color: isError ? ledRed.opacity(0.9) : (isActive ? ledGreen.opacity(0.95) : .clear),
                         radius: (isActive || isError) ? 8 * scale : 0
                     )
-                    .contentShape(Rectangle().inset(by: -8 * scale))
+                    .contentShape(Rectangle().inset(by: -9 * scale))
                     .position(x: node.x * scale, y: node.y * scale)
                     .onTapGesture {
-                        viewModel.playSequence(code: node.id)
+                        if !isLockedInListen {
+                            viewModel.handleBoardNodeTap(node: node)
+                        }
                     }
+
+                    let labelOpacity: Double = {
+                        if isActive { return 1.0 }
+                        if isLockedInListen { return 0.18 }
+                        if viewModel.isBlindMode {
+                            return viewModel.mode == .listen ? 0.25 : 0.0
+                        }
+                        if isFadedMastery {
+                            return viewModel.mode == .listen ? 0.45 : 0.15
+                        }
+                        return 1.0
+                    }()
 
                     Text(node.letter)
                         .font(.system(size: 16 * scale, weight: isActive ? .bold : .medium))
                         .foregroundColor(isActive ? .white : silkColor)
+                        .opacity(labelOpacity)
                         .position(x: node.lx * scale, y: node.ly * scale)
                         .allowsHitTesting(false)
                 }
 
-                // Bottom Capacitive Keyer Pad
+                // Bottom Capacitive Keyer Pad (or Replay Button in Listen mode)
                 ZStack {
                     RoundedRectangle(cornerRadius: 16 * scale, style: .continuous)
                         .fill(viewModel.isPressing ? Color(hex: 0x15281A) : Color(hex: 0x121419))
@@ -246,28 +267,41 @@ struct PCBBoardView: View {
                                 )
                         )
 
-                    VStack(spacing: 12 * scale) {
-                        Text("TAP / HOLD TO KEY")
-                            .font(.system(size: 12 * scale, weight: .semibold))
-                            .tracking(1.6 * scale)
-                            .foregroundColor(viewModel.isPressing ? ledGreen : Color(hex: 0x6C7380))
-
-                        ZStack(alignment: .leading) {
-                            RoundedRectangle(cornerRadius: 4 * scale)
-                                .fill(Color(hex: 0x1C2028))
-                                .frame(width: 220 * scale, height: 8 * scale)
-
-                            RoundedRectangle(cornerRadius: 4 * scale)
-                                .fill(ledGreen)
-                                .frame(width: max(0, CGFloat(viewModel.holdProgress) * 220 * scale), height: 8 * scale)
-
-                            Rectangle()
-                                .fill(Color(hex: 0x6E7685))
-                                .frame(width: 1.5 * scale, height: 14 * scale)
-                                .offset(x: 110 * scale - 0.75 * scale)
+                    if viewModel.mode == .listen {
+                        VStack(spacing: 4 * scale) {
+                            Text("TAP TO REPLAY SOUND")
+                                .font(.system(size: 13 * scale, weight: .semibold))
+                                .tracking(1.6 * scale)
+                                .foregroundColor(ledGreen)
+                            Text("Tap the matching LED above")
+                                .font(.system(size: 11 * scale))
+                                .foregroundColor(Color(hex: 0x6C7380))
                         }
+                        .allowsHitTesting(false)
+                    } else {
+                        VStack(spacing: 12 * scale) {
+                            Text(viewModel.drillGameOver ? "TAP TO START NEW RUN" : "TAP / HOLD TO KEY")
+                                .font(.system(size: 12 * scale, weight: .semibold))
+                                .tracking(1.6 * scale)
+                                .foregroundColor(viewModel.isPressing ? ledGreen : Color(hex: 0x6C7380))
+
+                            ZStack(alignment: .leading) {
+                                RoundedRectangle(cornerRadius: 4 * scale)
+                                    .fill(Color(hex: 0x1C2028))
+                                    .frame(width: 220 * scale, height: 8 * scale)
+
+                                RoundedRectangle(cornerRadius: 4 * scale)
+                                    .fill(ledGreen)
+                                    .frame(width: max(0, CGFloat(viewModel.holdProgress) * 220 * scale), height: 8 * scale)
+
+                                Rectangle()
+                                    .fill(Color(hex: 0x6E7685))
+                                    .frame(width: 1.5 * scale, height: 14 * scale)
+                                    .offset(x: 110 * scale - 0.75 * scale)
+                            }
+                        }
+                        .allowsHitTesting(false)
                     }
-                    .allowsHitTesting(false)
 
                     KeyPadTouchOverlay(
                         onDown: { viewModel.startKey() },
