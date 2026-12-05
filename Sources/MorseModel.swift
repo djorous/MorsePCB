@@ -75,6 +75,11 @@ enum MorseBoardData {
         uniqueKeysWithValues: nodes.map { ($0.letter, $0.id) }
     )
 
+    /// Returns true if no valid letter extends `code` (so we can commit immediately with 0ms wait).
+    static func isLeafCode(_ code: String) -> Bool {
+        nodeByCode[code + "."] == nil && nodeByCode[code + "-"] == nil
+    }
+
     static func formatMorse(_ code: String) -> String {
         code.replacingOccurrences(of: ".", with: "·")
             .replacingOccurrences(of: "-", with: "–")
@@ -83,12 +88,21 @@ enum MorseBoardData {
 
 @MainActor
 final class MorseViewModel: ObservableObject {
+    private static let highScoreKey = "morse_pcb_high_score"
+
     @Published var mode: TrainerMode = .free
     @Published var dashThresholdMs: Double = 180
     @Published var currentPath: String = ""
     @Published var decodedOutput: String = ""
-    @Published var drillTarget: String = "E"
-    @Published var drillStreak: Int = 0
+
+    // Drill Game State
+    @Published var drillWord: String = "SOS"
+    @Published var drillLetterIndex: Int = 0
+    @Published var wordsCompleted: Int = 0
+    @Published var score: Int = 0
+    @Published var highScore: Int = UserDefaults.standard.integer(forKey: highScoreKey)
+    @Published var streak: Int = 0
+
     @Published var statusOverride: String? = nil
     @Published var errorPath: String? = nil
     @Published var isPressing: Bool = false
@@ -103,6 +117,22 @@ final class MorseViewModel: ObservableObject {
     private var playbackWorkItems: [DispatchWorkItem] = []
     private var holdTimer: Timer?
 
+    /// Current word length: starts at 3, adds +1 every 10 completed words (up to 7).
+    var currentWordLength: Int {
+        min(WordDictionary.maxLength, WordDictionary.minLength + (wordsCompleted / 10))
+    }
+
+    /// Progress within the current 10-word tier (1...10).
+    var wordInTier: Int {
+        (wordsCompleted % 10) + 1
+    }
+
+    var currentTargetLetter: String {
+        let chars = Array(drillWord)
+        guard drillLetterIndex < chars.count else { return "" }
+        return String(chars[drillLetterIndex])
+    }
+
     var activePrefixes: Set<String> {
         var set = Set<String>()
         guard !currentPath.isEmpty else { return set }
@@ -113,14 +143,10 @@ final class MorseViewModel: ObservableObject {
     }
 
     var readoutLabel: String {
-        mode == .free ? "DECODED OUTPUT" : "DRILL MODE  •  STREAK: \(drillStreak)"
-    }
-
-    var readoutMainText: String {
         if mode == .free {
-            return decodedOutput.isEmpty ? " " : decodedOutput
+            return "DECODED OUTPUT"
         } else {
-            return "Key: \(drillTarget)"
+            return "LVL \(currentWordLength - 2) (\(currentWordLength)L • \(wordInTier)/10)  •  SCORE \(score)  •  BEST \(highScore)"
         }
     }
 
@@ -144,9 +170,16 @@ final class MorseViewModel: ObservableObject {
         errorPath = nil
         statusOverride = nil
         if newMode == .drill {
-            drillStreak = 0
-            pickNextDrill()
+            resetDrillGame()
         }
+    }
+
+    func resetDrillGame() {
+        wordsCompleted = 0
+        score = 0
+        streak = 0
+        drillLetterIndex = 0
+        drillWord = WordDictionary.randomWord(length: WordDictionary.minLength, excluding: "")
     }
 
     func performPrimaryAction() {
@@ -158,7 +191,9 @@ final class MorseViewModel: ObservableObject {
             errorPath = nil
             statusOverride = nil
         } else {
-            if let code = MorseBoardData.codeByLetter[drillTarget] {
+            // Hint plays the current target letter and resets streak multiplier
+            streak = 0
+            if let code = MorseBoardData.codeByLetter[currentTargetLetter] {
                 playSequence(code: code)
             }
         }
@@ -212,7 +247,12 @@ final class MorseViewModel: ObservableObject {
 
         if MorseBoardData.nodeByCode[nextPath] != nil {
             currentPath = nextPath
-            scheduleCommit()
+            if MorseBoardData.isLeafCode(nextPath) {
+                // Leaf node (e.g. O, H, V, F, L, P, J, B, X, C, Y, Z, Q): commit immediately after a brief visual flash
+                scheduleCommit(delayOverride: 0.14)
+            } else {
+                scheduleCommit(delayOverride: nil)
+            }
         } else {
             let prev = currentPath
             currentPath = ""
@@ -266,18 +306,18 @@ final class MorseViewModel: ObservableObject {
             self.statusOverride = nil
         }
         playbackWorkItems.append(clearWork)
-        DispatchQueue.main.asyncAfter(deadline: .now() + offset + 0.45, execute: clearWork)
+        DispatchQueue.main.asyncAfter(deadline: .now() + offset + 0.40, execute: clearWork)
     }
 
-    private func scheduleCommit() {
+    private func scheduleCommit(delayOverride: Double?) {
         cancelCommit()
-        // Generous inter-letter pause (~850ms at 180ms threshold) so chaining multiple dashes is effortless
-        let letterGapSec = max(0.85, (dashThresholdMs / 1000.0) * 4.5)
+        // Snappy ~450ms inter-letter pause at 180ms threshold (scales with slider)
+        let delay = delayOverride ?? max(0.36, (dashThresholdMs / 1000.0) * 2.5)
         let work = DispatchWorkItem { [weak self] in
             self?.commitCurrentPath()
         }
         commitWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + letterGapSec, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func commitCurrentPath() {
@@ -288,24 +328,61 @@ final class MorseViewModel: ObservableObject {
             decodedOutput = String((decodedOutput + letter).suffix(24))
             currentPath = ""
         } else {
-            if letter == drillTarget {
-                drillStreak += 1
-                haptics.success()
-                statusOverride = "✓ \(letter)"
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    self.currentPath = ""
-                    self.statusOverride = nil
-                    self.pickNextDrill()
+            let target = currentTargetLetter
+            if letter == target {
+                streak += 1
+                let multiplier = min(5, 1 + (streak / 5))
+                let letterPoints = 10 * multiplier
+                addScore(letterPoints)
+                currentPath = ""
+
+                if drillLetterIndex + 1 < drillWord.count {
+                    drillLetterIndex += 1
+                    statusOverride = "✓ \(letter)  +\(letterPoints)"
+                    let clearWork = DispatchWorkItem { [weak self] in
+                        self?.statusOverride = nil
+                    }
+                    playbackWorkItems.append(clearWork)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: clearWork)
+                } else {
+                    // Word completed!
+                    let completedLen = drillWord.count
+                    let wordBonus = 50 * completedLen
+                    addScore(wordBonus)
+                    wordsCompleted += 1
+                    haptics.success()
+
+                    let leveledUp = (wordsCompleted % 10 == 0) && (currentWordLength <= WordDictionary.maxLength)
+                    statusOverride = leveledUp
+                        ? "LEVEL UP! \(currentWordLength)-LETTER WORDS  +\(wordBonus)"
+                        : "WORD CLEAR!  +\(wordBonus)"
+
+                    let nextWordWork = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.drillLetterIndex = 0
+                        self.drillWord = WordDictionary.randomWord(
+                            length: self.currentWordLength,
+                            excluding: self.drillWord
+                        )
+                        self.statusOverride = nil
+                    }
+                    playbackWorkItems.append(nextWordWork)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + (leveledUp ? 0.95 : 0.45), execute: nextWordWork)
                 }
-                playbackWorkItems.append(work)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
             } else {
-                drillStreak = 0
+                streak = 0
                 let wrong = currentPath
                 currentPath = ""
-                triggerErrorFlash(path: wrong, message: "✗ Got \(letter)")
+                triggerErrorFlash(path: wrong, message: "✗ Got \(letter) (need \(target))")
             }
+        }
+    }
+
+    private func addScore(_ points: Int) {
+        score += points
+        if score > highScore {
+            highScore = score
+            UserDefaults.standard.set(highScore, forKey: Self.highScoreKey)
         }
     }
 
@@ -320,15 +397,6 @@ final class MorseViewModel: ObservableObject {
         }
         playbackWorkItems.append(work)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
-    }
-
-    private func pickNextDrill() {
-        let letters = Array(MorseBoardData.codeByLetter.keys)
-        var next = drillTarget
-        while next == drillTarget, let candidate = letters.randomElement() {
-            next = candidate
-        }
-        drillTarget = next
     }
 
     private func cancelCommit() {

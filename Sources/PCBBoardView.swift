@@ -1,7 +1,6 @@
 import SwiftUI
 import UIKit
 
-/// Native UIKit touch-down / touch-up receiver so rapid & long presses never get dropped by SwiftUI DragGesture.
 private struct KeyPadTouchOverlay: UIViewRepresentable {
     let onDown: () -> Void
     let onUp: () -> Void
@@ -235,7 +234,7 @@ struct PCBBoardView: View {
                         .allowsHitTesting(false)
                 }
 
-                // Bottom Capacitive Keyer Pad (backed by native UIKit touch view)
+                // Bottom Capacitive Keyer Pad
                 ZStack {
                     RoundedRectangle(cornerRadius: 16 * scale, style: .continuous)
                         .fill(viewModel.isPressing ? Color(hex: 0x15281A) : Color(hex: 0x121419))

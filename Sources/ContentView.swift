@@ -14,6 +14,7 @@ struct ContentView: View {
             bg.ignoresSafeArea()
 
             VStack(spacing: 10) {
+                // Top Mode & Threshold Controls
                 HStack(spacing: 10) {
                     HStack(spacing: 2) {
                         ForEach(TrainerMode.allCases, id: \.self) { mode in
@@ -67,24 +68,51 @@ struct ContentView: View {
                         )
                 )
 
+                // Status Readout Bar
                 HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(viewModel.readoutLabel)
-                            .font(.system(size: 11, weight: .medium))
-                            .tracking(0.8)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .tracking(0.6)
                             .foregroundColor(muted)
-
-                        Text(viewModel.readoutMainText)
-                            .font(.system(size: 20, weight: .bold, design: .monospaced))
-                            .foregroundColor(Color(hex: 0xE4E7EC))
                             .lineLimit(1)
-                            .truncationMode(.head)
+                            .minimumScaleFactor(0.8)
+
+                        if viewModel.mode == .free {
+                            Text(viewModel.decodedOutput.isEmpty ? " " : viewModel.decodedOutput)
+                                .font(.system(size: 20, weight: .bold, design: .monospaced))
+                                .foregroundColor(Color(hex: 0xE4E7EC))
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                        } else {
+                            // Progressive Word Display: green = done, bright underlined = current, dim = upcoming
+                            HStack(spacing: 6) {
+                                let chars = Array(viewModel.drillWord)
+                                ForEach(chars.indices, id: \.self) { idx in
+                                    let isDone = idx < viewModel.drillLetterIndex
+                                    let isCurrent = idx == viewModel.drillLetterIndex
+                                    Text(String(chars[idx]))
+                                        .font(.system(size: 22, weight: .bold, design: .monospaced))
+                                        .foregroundColor(
+                                            isDone ? ledGreen : (isCurrent ? .white : Color(hex: 0x525866))
+                                        )
+                                        .padding(.bottom, 2)
+                                        .overlay(
+                                            Rectangle()
+                                                .fill(isCurrent ? ledGreen : .clear)
+                                                .frame(height: 2),
+                                            alignment: .bottom
+                                        )
+                                }
+                            }
+                        }
 
                         Text(viewModel.readoutCodeText.isEmpty ? " " : viewModel.readoutCodeText)
-                            .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                            .tracking(2)
+                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                            .tracking(1.6)
                             .foregroundColor(ledGreen)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
 
                     Spacer()
@@ -119,6 +147,7 @@ struct ContentView: View {
                         )
                 )
 
+                // Interactive PCB Card
                 PCBBoardView(viewModel: viewModel)
                     .frame(maxHeight: .infinity)
 

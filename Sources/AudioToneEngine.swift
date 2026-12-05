@@ -1,8 +1,6 @@
 import AVFoundation
 import os
 
-/// Low-latency 650 Hz sine-wave generator using AVAudioEngine.
-/// Uses `.playback` audio session category so tone plays even when the iPhone silent switch is on.
 final class AudioToneEngine {
     private let engine = AVAudioEngine()
     private var sourceNode: AVAudioSourceNode?
@@ -39,7 +37,7 @@ final class AudioToneEngine {
         let frequency = 650.0
         let twoPi = 2.0 * Double.pi
         let phaseIncrement = twoPi * frequency / sampleRate
-        let rampStep = Float(1.0 / (sampleRate * 0.005)) // 5 ms anti-click ramp
+        let rampStep = Float(1.0 / (sampleRate * 0.005))
         let maxVolume: Float = 0.45
         let lock = self.stateLock
 

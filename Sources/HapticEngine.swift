@@ -1,6 +1,5 @@
 import UIKit
 
-/// Tactile feedback engine for keyer presses, dash threshold ticks, and drill results.
 final class HapticEngine {
     private let keyDownGenerator = UIImpactFeedbackGenerator(style: .medium)
     private let keyUpGenerator = UIImpactFeedbackGenerator(style: .light)
