@@ -14,7 +14,6 @@ struct ContentView: View {
             bg.ignoresSafeArea()
 
             VStack(spacing: 10) {
-                // Top Mode & Threshold Controls
                 HStack(spacing: 10) {
                     HStack(spacing: 2) {
                         ForEach(TrainerMode.allCases, id: \.self) { mode in
@@ -68,7 +67,6 @@ struct ContentView: View {
                         )
                 )
 
-                // Status Readout Bar
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(viewModel.readoutLabel)
@@ -121,7 +119,6 @@ struct ContentView: View {
                         )
                 )
 
-                // Interactive PCB Card
                 PCBBoardView(viewModel: viewModel)
                     .frame(maxHeight: .infinity)
 

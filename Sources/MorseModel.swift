@@ -8,7 +8,7 @@ enum NodeShapeType {
 }
 
 struct MorseNode: Identifiable {
-    let id: String // Morse code sequence, e.g. ".-"
+    let id: String
     let letter: String
     let type: NodeShapeType
     let x: CGFloat
@@ -263,11 +263,7 @@ final class MorseViewModel: ObservableObject {
         let clearWork = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.currentPath = ""
-            if self.mode == .free {
-                self.statusOverride = nil
-            } else {
-                self.statusOverride = nil
-            }
+            self.statusOverride = nil
         }
         playbackWorkItems.append(clearWork)
         DispatchQueue.main.asyncAfter(deadline: .now() + offset + 0.45, execute: clearWork)
@@ -275,7 +271,8 @@ final class MorseViewModel: ObservableObject {
 
     private func scheduleCommit() {
         cancelCommit()
-        let letterGapSec = max(0.42, (dashThresholdMs / 1000.0) * 2.6)
+        // Generous inter-letter pause (~850ms at 180ms threshold) so chaining multiple dashes is effortless
+        let letterGapSec = max(0.85, (dashThresholdMs / 1000.0) * 4.5)
         let work = DispatchWorkItem { [weak self] in
             self?.commitCurrentPath()
         }

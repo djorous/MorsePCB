@@ -7,7 +7,6 @@ final class AudioToneEngine {
     private let engine = AVAudioEngine()
     private var sourceNode: AVAudioSourceNode?
     private let stateLock = OSAllocatedUnfairLock(initialState: ToneState())
-    private var isStarted = false
 
     private struct ToneState {
         var targetGain: Float = 0.0
@@ -83,7 +82,6 @@ final class AudioToneEngine {
             configureAudioSession()
             do {
                 try engine.start()
-                isStarted = true
             } catch {
                 print("AVAudioEngine start error: \(error)")
             }

@@ -1,4 +1,45 @@
 import SwiftUI
+import UIKit
+
+/// Native UIKit touch-down / touch-up receiver so rapid & long presses never get dropped by SwiftUI DragGesture.
+private struct KeyPadTouchOverlay: UIViewRepresentable {
+    let onDown: () -> Void
+    let onUp: () -> Void
+
+    func makeUIView(context: Context) -> TouchPadView {
+        let view = TouchPadView()
+        view.backgroundColor = .clear
+        view.isMultipleTouchEnabled = false
+        view.onDown = onDown
+        view.onUp = onUp
+        return view
+    }
+
+    func updateUIView(_ uiView: TouchPadView, context: Context) {
+        uiView.onDown = onDown
+        uiView.onUp = onUp
+    }
+
+    final class TouchPadView: UIView {
+        var onDown: (() -> Void)?
+        var onUp: (() -> Void)?
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesBegan(touches, with: event)
+            onDown?()
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesEnded(touches, with: event)
+            onUp?()
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesCancelled(touches, with: event)
+            onUp?()
+        }
+    }
+}
 
 struct PCBBoardView: View {
     @ObservedObject var viewModel: MorseViewModel
@@ -75,7 +116,6 @@ struct PCBBoardView: View {
 
                 // Antenna & Traces
                 Canvas { context, _ in
-                    // Start Antenna
                     var antenna = Path()
                     antenna.move(to: CGPoint(x: 170 * scale, y: 40 * scale))
                     antenna.addLine(to: CGPoint(x: 192 * scale, y: 40 * scale))
@@ -153,7 +193,6 @@ struct PCBBoardView: View {
                         return traceColor
                     }()
 
-                    // LED Shape
                     Group {
                         switch node.type {
                         case .circle:
@@ -189,7 +228,6 @@ struct PCBBoardView: View {
                         viewModel.playSequence(code: node.id)
                     }
 
-                    // Letter Silkscreen Label
                     Text(node.letter)
                         .font(.system(size: 16 * scale, weight: isActive ? .bold : .medium))
                         .foregroundColor(isActive ? .white : silkColor)
@@ -197,7 +235,7 @@ struct PCBBoardView: View {
                         .allowsHitTesting(false)
                 }
 
-                // Bottom Capacitive Keyer Pad
+                // Bottom Capacitive Keyer Pad (backed by native UIKit touch view)
                 ZStack {
                     RoundedRectangle(cornerRadius: 16 * scale, style: .continuous)
                         .fill(viewModel.isPressing ? Color(hex: 0x15281A) : Color(hex: 0x121419))
@@ -215,7 +253,6 @@ struct PCBBoardView: View {
                             .tracking(1.6 * scale)
                             .foregroundColor(viewModel.isPressing ? ledGreen : Color(hex: 0x6C7380))
 
-                        // Hold duration bar with 50% dash threshold tick
                         ZStack(alignment: .leading) {
                             RoundedRectangle(cornerRadius: 4 * scale)
                                 .fill(Color(hex: 0x1C2028))
@@ -231,18 +268,15 @@ struct PCBBoardView: View {
                                 .offset(x: 110 * scale - 0.75 * scale)
                         }
                     }
+                    .allowsHitTesting(false)
+
+                    KeyPadTouchOverlay(
+                        onDown: { viewModel.startKey() },
+                        onUp: { viewModel.endKey() }
+                    )
                 }
                 .frame(width: 300 * scale, height: 84 * scale)
                 .position(x: 180 * scale, y: 470 * scale)
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { _ in
-                            viewModel.startKey()
-                        }
-                        .onEnded { _ in
-                            viewModel.endKey()
-                        }
-                )
             }
             .frame(width: boardW, height: boardH)
             .shadow(color: .black.opacity(0.65), radius: 18, x: 0, y: 12)
