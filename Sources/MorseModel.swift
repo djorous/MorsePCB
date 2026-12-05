@@ -132,7 +132,8 @@ final class MorseViewModel: ObservableObject {
     private static let drillHighScoreKey = "morse_pcb_high_score"
     private static let listenHighScoreKey = "morse_pcb_listen_high_score"
     private static let kochLevelKey = "morse_pcb_koch_level"
-    private static let letterStatsKey = "morse_pcb_letter_stats"
+    private static let drillLetterStatsKey = "morse_pcb_drill_letter_stats"
+    private static let listenLetterStatsKey = "morse_pcb_listen_letter_stats"
 
     private static let dashThresholdKey = "morse_pcb_dash_threshold_ms"
     private static let commitDelayKey = "morse_pcb_commit_delay_ms"
@@ -199,8 +200,9 @@ final class MorseViewModel: ObservableObject {
     var listenMissRevealDelay: Double = 0.35
     var listenPostRevealNextDelay: Double = 0.40
 
-    // Persisted per-letter stats
-    @Published private(set) var letterStats: [String: LetterStat] = [:]
+    // Separate per-letter stats so Listen accuracy never fades Drill keys
+    @Published private(set) var drillLetterStats: [String: LetterStat] = [:]
+    @Published private(set) var listenLetterStats: [String: LetterStat] = [:]
 
     // Shared UI feedback
     @Published var statusOverride: String? = nil
@@ -266,12 +268,15 @@ final class MorseViewModel: ObservableObject {
         return Int((Double(hits) / Double(recentListenResults.count)) * 100.0)
     }
 
+    /// Drill-only mastery count shown in Settings.
     var masteredCount: Int {
-        letterStats.values.filter { $0.isMastered }.count
+        drillLetterStats.values.filter { $0.isMastered }.count
     }
 
+    /// Auto-fading mastery applies strictly in Drill mode and uses only Drill keying stats.
     func isLetterMastered(_ letter: String) -> Bool {
-        letterStats[letter]?.isMastered ?? false
+        guard mode == .drill else { return false }
+        return drillLetterStats[letter]?.isMastered ?? false
     }
 
     var shouldHidePCBInDrill: Bool {
@@ -346,7 +351,8 @@ final class MorseViewModel: ObservableObject {
     }
 
     func resetMasteryStats() {
-        letterStats.removeAll()
+        drillLetterStats.removeAll()
+        listenLetterStats.removeAll()
         saveLetterStats()
     }
 
@@ -414,7 +420,7 @@ final class MorseViewModel: ObservableObject {
     }
 
     private func pickNextDrillWord() {
-        let weights = currentLetterWeights()
+        let weights = currentLetterWeights(from: drillLetterStats)
         let next = WordDictionary.pickBalancedWord(
             length: currentWordLength,
             usedWords: usedWordsInRun,
@@ -451,7 +457,7 @@ final class MorseViewModel: ObservableObject {
 
     private func pickNextListenTarget() {
         let pool = activeKochLetters
-        let weights = currentLetterWeights()
+        let weights = currentLetterWeights(from: listenLetterStats)
 
         var totalWeight = 0.0
         let weightedPool: [(String, Double)] = pool.map { ch in
@@ -506,7 +512,7 @@ final class MorseViewModel: ObservableObject {
         let expectedLetter = listenTarget
 
         if guessedLetter == expectedLetter {
-            recordLetterResult(expectedLetter, hit: true)
+            recordListenLetterResult(expectedLetter, hit: true)
             listenStreak += 1
             recentListenResults.append(true)
             if recentListenResults.count > 10 { recentListenResults.removeFirst() }
@@ -532,7 +538,7 @@ final class MorseViewModel: ObservableObject {
                 nextListenPrompt(delay: 0.55)
             }
         } else {
-            recordLetterResult(expectedLetter, hit: false)
+            recordListenLetterResult(expectedLetter, hit: false)
             listenStreak = 0
             recentListenResults.append(false)
             if recentListenResults.count > 10 { recentListenResults.removeFirst() }
@@ -541,7 +547,6 @@ final class MorseViewModel: ObservableObject {
             errorPath = node.id
             statusOverride = "✗ \(guessedLetter)  —  was \(expectedLetter)"
 
-            // Capture the missed letter's code locally so it cannot race with the next prompt
             let missedCode = MorseBoardData.codeByLetter[expectedLetter]
             let revealWork = DispatchWorkItem { [weak self] in
                 guard let self, self.mode == .listen else { return }
@@ -733,7 +738,7 @@ final class MorseViewModel: ObservableObject {
         } else if mode == .drill {
             let target = currentDrillLetter
             if letter == target {
-                recordLetterResult(target, hit: true)
+                recordDrillLetterResult(target, hit: true)
                 drillStreak += 1
 
                 let netResponseSec = max(0.0, drillLastReleaseTime - drillLetterPromptTime)
@@ -775,7 +780,7 @@ final class MorseViewModel: ObservableObject {
                     DispatchQueue.main.asyncAfter(deadline: .now() + (leveledUp ? 0.90 : 0.42), execute: nextWordWork)
                 }
             } else {
-                recordLetterResult(target, hit: false)
+                recordDrillLetterResult(target, hit: false)
                 drillStreak = 0
                 drillLives = max(0, drillLives - 1)
                 let wrong = currentPath
@@ -820,32 +825,47 @@ final class MorseViewModel: ObservableObject {
         }
     }
 
-    private func recordLetterResult(_ letter: String, hit: Bool) {
-        var stat = letterStats[letter] ?? LetterStat()
+    private func recordDrillLetterResult(_ letter: String, hit: Bool) {
+        var stat = drillLetterStats[letter] ?? LetterStat()
         if hit { stat.hits += 1 } else { stat.misses += 1 }
-        letterStats[letter] = stat
+        drillLetterStats[letter] = stat
         saveLetterStats()
     }
 
-    private func currentLetterWeights() -> [String: Double] {
+    private func recordListenLetterResult(_ letter: String, hit: Bool) {
+        var stat = listenLetterStats[letter] ?? LetterStat()
+        if hit { stat.hits += 1 } else { stat.misses += 1 }
+        listenLetterStats[letter] = stat
+        saveLetterStats()
+    }
+
+    private func currentLetterWeights(from stats: [String: LetterStat]) -> [String: Double] {
         var weights: [String: Double] = [:]
         for ch in WordDictionary.kochOrder {
-            weights[ch] = (letterStats[ch] ?? LetterStat()).practiceWeight
+            weights[ch] = (stats[ch] ?? LetterStat()).practiceWeight
         }
         return weights
     }
 
     private func loadLetterStats() {
-        guard let data = UserDefaults.standard.data(forKey: Self.letterStatsKey),
-              let decoded = try? JSONDecoder().decode([String: LetterStat].self, from: data) else {
-            return
+        let ud = UserDefaults.standard
+        if let data = ud.data(forKey: Self.drillLetterStatsKey),
+           let decoded = try? JSONDecoder().decode([String: LetterStat].self, from: data) {
+            drillLetterStats = decoded
         }
-        letterStats = decoded
+        if let data = ud.data(forKey: Self.listenLetterStatsKey),
+           let decoded = try? JSONDecoder().decode([String: LetterStat].self, from: data) {
+            listenLetterStats = decoded
+        }
     }
 
     private func saveLetterStats() {
-        if let data = try? JSONEncoder().encode(letterStats) {
-            UserDefaults.standard.set(data, forKey: Self.letterStatsKey)
+        let ud = UserDefaults.standard
+        if let data = try? JSONEncoder().encode(drillLetterStats) {
+            ud.set(data, forKey: Self.drillLetterStatsKey)
+        }
+        if let data = try? JSONEncoder().encode(listenLetterStats) {
+            ud.set(data, forKey: Self.listenLetterStatsKey)
         }
     }
 
